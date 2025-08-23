@@ -1,0 +1,6 @@
+.env
+./dist
+info.txt
+./node_modules
+./logs
+.package-lock.json
