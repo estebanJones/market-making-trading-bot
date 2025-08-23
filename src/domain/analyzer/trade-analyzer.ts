@@ -1,9 +1,20 @@
+import type { Trade } from "../../infrastructure/ascendex/dto/Trade.js";
+import type { DominanceSnapshot } from "../dto/DominanceSnapshot.interface.js";
+import type { SpreadDynamic } from "../dto/SpreadDynamic.interface.js";
+import type { DistributionDynamic } from "../dto/DistributionDynamic.interface.js";
+import logger from "../../infrastructure/logger/logger.js";
+import redisManager from "../../infrastructure/redis/redis-manager.js";
+import { TradeDominanceService } from "./service/dominance/TradeDominanceService.service.js";
+import { TradeDistributionService } from "./service/distribution/TradeDistributionService.service.js";
 /**
  * Vérifier de quel côté se trouve la majorité des transactions
  * Analyse si la majorité des transactions réelles sont côté buy ou sell.
  */
-function tradeDominance() {
 
+function trackDominance(trades: Trade[], dominanceService: TradeDominanceService): Promise<DominanceSnapshot> {
+    const trade = trades[0] ? trades[0] : {} as Trade;
+    dominanceService.trackDominance(trade);
+    return dominanceService.snapshotFromRedis();
 }
 
 /**
@@ -12,8 +23,11 @@ function tradeDominance() {
  * Gros volumes exécutés côté bid = vendeurs agressifs.
  * Les petits trades multiples ≠ les gros ordres isolés.
  */
-function whalesDominanceAndAverageVolume() {
+function whalesDominanceAndAverageVolume(trades: Trade[], tradeDistributionService: TradeDistributionService): DistributionDynamic {
+    const trade = trades[0] ? trades[0] : {} as Trade;
+    tradeDistributionService.trackDistribution(trade);
 
+    return tradeDistributionService.snapshot();
 }
 
 /**
@@ -50,3 +64,48 @@ function blockTrades() {
 function slippage() {
 
 }
+
+/**
+ * Un spread étroit → marché compétitif, souvent équilibré.
+ * Un spread large → moins de liquidité immédiate, tendance plus fragile.
+ * Si le spread s’élargit soudainement côté ask → vendeurs hésitent à vendre (pression acheteuse).
+ * Si le spread s’élargit côté bid → acheteurs se retirent (pression vendeuse).
+ */
+async function spreadDynamic(
+    bestBid: number,
+    bestAsk: number
+): Promise<SpreadDynamic> {
+    const spread = bestAsk - bestBid;
+    let previousSpread = await redisManager.getKeyValue("spread");
+    const spreadDynamic: SpreadDynamic = { buyPreasure: false, sellPreasure: false, hesitation: false };
+    // Évolution du spread
+    if (previousSpread !== null) {
+        if (spread > parseFloat(previousSpread)) {
+            // Spread s’élargit → on regarde le côté
+            const askChange = bestAsk - (bestBid + parseFloat(previousSpread));
+
+            if (askChange > 0) {
+                spreadDynamic.buyPreasure = true;
+                logger.info(
+                    " | 📈 Spread s’élargit côté ASK → vendeurs hésitent → pression acheteuse.");
+
+            } else {
+                spreadDynamic.sellPreasure = true;
+                logger.info(
+                    " | 📉 Spread s’élargit côté BID → acheteurs se retirent → pression vendeuse.");
+
+            }
+        } else if (spread < parseFloat(previousSpread)) {
+            spreadDynamic.hesitation = true;
+            logger.info(" | 🔄 Spread se resserre → compétition accrue, arbitrage.");
+        }
+    };
+    return spreadDynamic;
+}
+
+const tradeAnalyzer = {
+    trackDominance,
+    spreadDynamic,
+    whalesDominanceAndAverageVolume
+}
+export default tradeAnalyzer;

@@ -3,7 +3,9 @@ import ascendexApi from "../../infrastructure/ascendex/ascendex-api.js";
 import logger from "../../infrastructure/logger/logger.js";
 import { ConstantesParametrage } from "../config/ConstantesParametrage.js";
 import depthAnalyzer from "../analyzer/depth-analyzer.js";
+import tradeAnalyzer from "../analyzer/trade-analyzer.js";
 import spoofingGuard from "../rules/spoofing-guard.js";
+import { TradeDominanceService } from "../analyzer/service/dominance/TradeDominanceService.service.js";
 import type { SpoofingWall } from "../dto/SpoofingWall.js";
 import type { PotentialOrder } from "../../infrastructure/ascendex/dto/PotentialOrder.interface.js";
 import type { Trade } from "../../infrastructure/ascendex/dto/Trade.js";
@@ -13,6 +15,10 @@ import type { BinanceOrdersBidsAsks } from "../../infrastructure/binance/dto/Bin
 import type { OrderBookWall } from "../dto/OrderBookWall.interface.js";
 import type { SpreadDynamic } from "../dto/SpreadDynamic.interface.js";
 import type { CumulDepthDynamic } from "../dto/CumulDepthDynamic.interface.js";
+import type { DominanceSnapshot } from "../dto/DominanceSnapshot.interface.js";
+import { TradeDistributionService } from "../analyzer/service/distribution/TradeDistributionService.service.js";
+import type { DistributionDynamic } from "../dto/DistributionDynamic.interface.js";
+
 
 let recentTrades: any[] = [];
 let potentialOrdersWithSpread: PotentialOrder;
@@ -23,12 +29,23 @@ let spoofing: Map<string, Wall[]>;
 let isLargeSpread: boolean;
 let spreadDynamic: SpreadDynamic;
 let cumulDepthDynamic: CumulDepthDynamic[];
+let dominanceSnapshot: DominanceSnapshot;
+let distributionDynamic: DistributionDynamic;
+
+
+const dominanceService: TradeDominanceService = new TradeDominanceService({
+  windowMs: 15_000,
+  symbol: "ETHUSDT",
+  bucketSeconds: 1,
+  redisTtlSeconds: 120
+});
+
+const tradeDistributionService: TradeDistributionService = new TradeDistributionService({ windowMs: 60_000 });
 
 async function handleDepth(binanceOrdersBidsAsks: BinanceOrdersBidsAsks | null): Promise<void> {
     //logger.debug(`Order book reçu: ${JSON.stringify(binanceOrdersBidsAsks)}`);
     if (binanceOrdersBidsAsks) {
-        potentialOrdersWithSpread = getPotentialOrder(binanceOrdersBidsAsks);
-        logger.data('')
+        potentialOrdersWithSpread = depthAnalyzer.getPotentialOrder(binanceOrdersBidsAsks);
         imbalanceVolumeControl = depthAnalyzer.imbalanceControleDominance(binanceOrdersBidsAsks);
         bidWall = depthAnalyzer.detectWalls(binanceOrdersBidsAsks.bids);
         askWall = depthAnalyzer.detectWalls(binanceOrdersBidsAsks.asks);
@@ -49,8 +66,11 @@ async function handleTrades(trades: Trade[], symbol: string): Promise<void> {
         logger.warning("Aucun trade trouvé dans le message");
         return;
     }
+    
     spoofing = await spoofingGuard.isSpoofingDetected(bidWall, askWall);
-    spreadDynamic = await depthAnalyzer.spreadDynamic(potentialOrdersWithSpread.bestBidPrice, potentialOrdersWithSpread.bestSellPrice);
+    spreadDynamic = await tradeAnalyzer.spreadDynamic(potentialOrdersWithSpread.bestBidPrice, potentialOrdersWithSpread.bestSellPrice);
+    dominanceSnapshot = await tradeAnalyzer.trackDominance(trades, dominanceService);
+    distributionDynamic = await tradeAnalyzer.whalesDominanceAndAverageVolume(trades, tradeDistributionService);
     // recentTrades = tradeMapper.filterTrade(recentTrades, trades, ConstantesParametrage.TRADE_LOOKBACK_MS);
     // logger.debug("recentTrades " + JSON.stringify(recentTrades))
     // const imbalance = calculsUtils.getImbalance(recentTrades);
@@ -84,23 +104,7 @@ async function maybePlaceOrder(
     }
 }
 
-function getPotentialOrder(orderBook: BinanceOrdersBidsAsks): PotentialOrder {
-    const bestBidPrice = orderBook.bids[0] ? parseFloat(orderBook.bids[0].price) : 0;
-    const buyPrice = (bestBidPrice * (1 - ConstantesParametrage.SPREAD_OFFSET)).toFixed(2);
 
-    const bestSellPrice = orderBook.asks[0] ? parseFloat(orderBook.asks[0].price) : 0;
-    const sellPrice = (bestSellPrice * (1 + ConstantesParametrage.SPREAD_OFFSET)).toFixed(2);
-
-    logger.info(`ℹ[SPREAD] Bid: ${bestBidPrice}, Ask: ${bestSellPrice}`);
-    logger.info(`ℹMaking market: BUY @ ${buyPrice}, SELL @ ${sellPrice}`);
-
-    return {
-        bestBidPrice,
-        bestSellPrice,
-        buyPrice,
-        sellPrice
-    };
-}
 
 const marketMakerStrategy = { handleDepth, handleTrades, handleUserData };
 export default marketMakerStrategy;

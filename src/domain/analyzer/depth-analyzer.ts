@@ -8,8 +8,8 @@ import type { Bid } from "../dto/bid.js";
 import type { Ask } from "../dto/ask.js";
 import type { OrderBookWall } from "../dto/OrderBookWall.interface.js";
 import type { DetectWallsOptions } from "../dto/DetectWallsOptions.interface.js";
-import type { SpreadDynamic } from "../dto/SpreadDynamic.interface.js";
 import type { CumulDepthDynamic } from "../dto/CumulDepthDynamic.interface.js";
+import type { PotentialOrder } from "../../infrastructure/ascendex/dto/PotentialOrder.interface.js";
 
 /**
  * Déséquilibre entre bids (acheteurs) et asks (vendeurs)
@@ -43,44 +43,6 @@ function imbalanceControleDominance(ordersBidsAsks: BinanceOrdersBidsAsks): Imba
     logger.info(`ImbalanceControl: ${JSON.stringify(imbalanceControl)}`);
 
     return imbalanceControl;
-}
-
-/**
- * Un spread étroit → marché compétitif, souvent équilibré.
- * Un spread large → moins de liquidité immédiate, tendance plus fragile.
- * Si le spread s’élargit soudainement côté ask → vendeurs hésitent à vendre (pression acheteuse).
- * Si le spread s’élargit côté bid → acheteurs se retirent (pression vendeuse).
- */
-async function spreadDynamic(
-    bestBid: number,
-    bestAsk: number
-): Promise<SpreadDynamic> {
-    const spread = bestAsk - bestBid;
-    let previousSpread = await redisManager.getKeyValue("spread");
-    const spreadDynamic: SpreadDynamic = { buyPreasure: false, sellPreasure: false, hesitation: false };
-    // Évolution du spread
-    if (previousSpread !== null) {
-        if (spread > parseFloat(previousSpread)) {
-            // Spread s’élargit → on regarde le côté
-            const askChange = bestAsk - (bestBid + parseFloat(previousSpread));
-
-            if (askChange > 0) {
-                spreadDynamic.buyPreasure = true;
-                logger.info(
-                    " | 📈 Spread s’élargit côté ASK → vendeurs hésitent → pression acheteuse.");
-
-            } else {
-                spreadDynamic.sellPreasure = true;
-                logger.info(
-                    " | 📉 Spread s’élargit côté BID → acheteurs se retirent → pression vendeuse.");
-
-            }
-        } else if (spread < parseFloat(previousSpread)) {
-            spreadDynamic.hesitation = true;
-            logger.info(" | 🔄 Spread se resserre → compétition accrue, arbitrage.");
-        }
-    };
-    return spreadDynamic;
 }
 
 function isLargeSpread(bestBid: number, bestAsk: number) {
@@ -187,12 +149,30 @@ function detectWalls(
     return walls;
 }
 
+function getPotentialOrder(orderBook: BinanceOrdersBidsAsks): PotentialOrder {
+    const bestBidPrice = orderBook.bids[0] ? parseFloat(orderBook.bids[0].price) : 0;
+    const buyPrice = (bestBidPrice * (1 - ConstantesParametrage.SPREAD_OFFSET)).toFixed(2);
+
+    const bestSellPrice = orderBook.asks[0] ? parseFloat(orderBook.asks[0].price) : 0;
+    const sellPrice = (bestSellPrice * (1 + ConstantesParametrage.SPREAD_OFFSET)).toFixed(2);
+
+    logger.info(`ℹ[SPREAD] Bid: ${bestBidPrice}, Ask: ${bestSellPrice}`);
+    logger.info(`ℹMaking market: BUY @ ${buyPrice}, SELL @ ${sellPrice}`);
+
+    return {
+        bestBidPrice,
+        bestSellPrice,
+        buyPrice,
+        sellPrice
+    };
+}
+
 const depthAnalyzer = {
     imbalanceControleDominance,
     detectWalls,
     isLargeSpread,
-    spreadDynamic,
-    cumulDepthVolume
+    cumulDepthVolume,
+    getPotentialOrder
 }
 
 export default depthAnalyzer;
